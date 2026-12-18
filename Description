@@ -1,0 +1,57 @@
+## Technical Architecture & Deep Dive
+
+### 1. Data Schema & Feature Engineering (`cycles_cache.parquet`)
+The offline pipeline parses 130 raw cycler CSV files covering three battery chemistries (`NCA`, `NCM`, and `NCM+NCA`) and aggregates time-series logs into ~59,218 per-cycle records stored in `cycles_cache.parquet`.
+
+* **Raw Signals Used:** `time/s`, `Ecell/V`, `<I>/mA`, `Q discharge/mA.h`, `Q charge/mA.h`, and `cycle number`.
+* **Filename Metadata Extraction:** Parses ambient test temperature (`°C`) and C-rate directly from each cell's filename (for example, `CY25-05` or `CY35-1`).
+* **Target Variable (`SoH %`):** Computed per cycle as discharge capacity divided by early-cycle nominal capacity.
+* **Derived Features:**
+  * `thermal_stress`: Computed as `c_rate * max(0, ambient_temp_c - 25)` to capture accelerated degradation under combined heat and fast-charging load.
+  * **Electrical & Timing Aggregates:** Voltage span, mean/min/max voltage and current, coulombic efficiency (`Q discharge / Q charge`), and cycle duration.
+
+---
+
+### 2. Dual-Track Feature Contract
+To serve both everyday buyers and technicians without maintaining separate codebases, the serialized bundle defines two explicit input schemas:
+
+| Track | Features | Intended User | Typical Inputs |
+| :--- | :---: | :--- | :--- |
+| **Road Mode** | 5 | Used-EV buyers, dealers | `cycle_number`, `chemistry_id`, `ambient_temp_c`, `c_rate`, `thermal_stress` |
+| **Full BMS Mode** | 15 | Service centers, diagnostics | Road Mode features + voltage stats, current stats, coulombic efficiency, voltage span, cycle duration |
+
+* **Missing-Value Handling:** Any omitted feature in either mode is automatically filled using `feature_defaults` saved inside `ev_road_battery_model.pkl` so the model never crashes on partial inputs.
+
+---
+
+### 3. Model Ensemble & Uncertainty Quantification
+* **Leak-Free Validation:** Splits are created with `GroupShuffleSplit` grouped by `cell_id`. Every cycle from a given physical cell stays strictly in either train or test, preventing optimistic cycle-to-cycle leakage.
+* **Point Estimate Blending:** Both tracks combine two gradient-boosted tree families:
+  $$\hat{y}_{\text{SoH}} = 0.70 \cdot \hat{y}_{\text{LGBM}} + 0.30 \cdot \hat{y}_{\text{HGB}}$$
+  Using `LGBMRegressor` (LightGBM) for fast, high-resolution splits alongside `HistGradientBoostingRegressor` (scikit-learn) for smoother regularization reduces single-model variance.
+* **Quantile Prediction Interval:** Two dedicated LightGBM quantile regressors trained at `alpha = 0.10` (`q10`) and `alpha = 0.90` (`q90`) produce lower and upper SoH bounds.
+* **Held-Out Test Metrics (Unseen `cell_id` Groups):**
+  * **MAE:** ~0.38% SoH
+  * **RMSE:** ~0.59% SoH
+
+---
+
+### 4. Inference Artifact (`ev_road_battery_model.pkl`)
+Exported via `joblib`, this single file freezes everything `app.py` needs at runtime:
+* Trained `LGBMRegressor` and `HistGradientBoostingRegressor` point models (Road + BMS tracks)
+* Trained `q10` and `q90` LightGBM quantile models
+* Exact ordered column lists (`feature_cols`, `road_feature_cols`)
+* Imputation fallback dictionary (`feature_defaults`)
+* Ensemble blend weights (`0.70` / `0.30`)
+
+At startup, `load_bundle()` reads the path from the `EV_MODEL_PATH` environment variable (falling back to `./ev_road_battery_model.pkl` in the repo root). `evaluate_used_ev()` then converts the predicted SoH (%) into real-world driving range using calendar-aging fade and `Wh/km` energy consumption math.
+
+---
+
+### 5. Repository Layout & Data Management
+```text
+├── app.py                     # Streamlit web interface (online inference only)
+├── train_best.py              # Offline ingestion, caching, training & export pipeline
+├── requirements.txt           # Runtime Python dependencies
+├── .gitignore                 # Excludes *.csv, *.parquet, __pycache__/
+└── ev_road_battery_model.pkl  # Serialized model bundle (commit if <100 MB, else Release/Drive)
